@@ -1,0 +1,38 @@
+---
+- name: Configure monitored nodes
+  hosts: localhost # Changed from 'nodes'
+  connection: local # Added for clarity
+  become: yes
+  tasks:
+    - name: Wait for cloud-init to complete
+      command: cloud-init status --wait
+      changed_when: false
+
+    - name: Install Docker and stress-ng
+      apt:
+        name:
+          - docker.io
+          - stress-ng
+        state: present
+        update_cache: yes
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ubuntu user to docker group
+      user:
+        name: ubuntu
+        groups: docker
+        append: yes
+
+    - name: Start node exporter container
+      community.docker.docker_container:
+        name: node_exporter
+        image: prom/node-exporter:latest
+        state: started
+        restart_policy: always
+        ports:
+          - "9100:9100"

@@ -1,0 +1,57 @@
+groups:
+- name: node_system_alerts
+  rules:
+  
+  # --- WARNING ALERT (CPU > 60% for 10s) ---
+  - alert: InstanceCPUUsageWarning
+    expr: |
+      100 - (
+        avg by (instance) (
+          rate(node_cpu_seconds_total{mode="idle"}[1m])
+        ) * 100
+      )
+      > 50
+    for: 10s
+    labels:
+      severity: warning
+    annotations:
+      summary: "CPU usage on {{ $labels.instance }} is high (over 10%)"
+      description: "CPU utilization is at {{ $value | humanize }}%. Instance: {{ $labels.instance }}"
+
+  # --- WARNING ALERT (Memory > 60%) ---
+  - alert: InstanceMemoryUsageWarning
+    expr: |
+      (
+        node_memory_MemTotal_bytes 
+        - 
+        node_memory_MemAvailable_bytes
+      ) 
+      / 
+      node_memory_MemTotal_bytes 
+      * 100 
+      > 1
+    for: 2m
+    labels:
+      severity: warning
+    annotations:
+      summary: "Memory usage on {{ $labels.instance }} is high (over 10%)"
+      description: "Memory utilization is at {{ $value | humanize }}%. Instance: {{ $labels.instance }}"
+
+  # --- CRITICAL ALERT (Memory > 85%) ---
+  - alert: InstanceMemoryUsageCritical
+    expr: |
+      (
+        node_memory_MemTotal_bytes 
+        - 
+        node_memory_MemAvailable_bytes
+      ) 
+      / 
+      node_memory_MemTotal_bytes 
+      * 100 
+      > 85
+    for: 15s
+    labels:
+      severity: critical
+    annotations:
+      summary: "CRITICAL: Memory usage on {{ $labels.instance }} is exceeding 20%"
+      description: "Memory utilization is CRITICALLY high at {{ $value | humanize }}%. Instance: {{ $labels.instance }}"

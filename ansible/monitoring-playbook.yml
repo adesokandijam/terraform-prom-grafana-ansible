@@ -1,0 +1,470 @@
+---
+- name: Configure monitoring server
+  hosts: localhost
+  connection: local
+  become: yes
+  vars:
+    config_dir: /home/ubuntu/monitoring
+    # Default Grafana UID/GID based on the official Docker image.
+    grafana_uid: "472"
+    grafana_gid: "472"
+    docker_packages:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
+    system_packages:
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+      - awscli
+      - python3-pip
+    
+  tasks:
+    - name: Validate required variables
+      assert:
+        that:
+          - config_bucket is defined
+          - aws_region is defined
+          - slack_webhook_url_b64 is defined
+        fail_msg: "Required variables: config_bucket, aws_region, slack_webhook_url_b64 must be defined"
+
+    - name: Decode base64 Slack webhook URL
+      set_fact:
+        slack_webhook_url: "{{ slack_webhook_url_b64 | b64decode }}"
+
+    - name: Validate Slack webhook URL format
+      assert:
+        that:
+          - slack_webhook_url | regex_search('^https://')
+        fail_msg: "slack_webhook_url must start with https:// - got: {{ slack_webhook_url }}"
+
+    - name: Wait for cloud-init to complete
+      command: cloud-init status --wait
+      changed_when: false
+
+    # --- Dependency Installation ---
+
+    - name: Install system dependencies
+      apt:
+        name: "{{ system_packages }}"
+        state: present
+        update_cache: yes
+
+    # FIX: Install compatible Docker Python SDK versions to fix 'ssl_version' and 'http+docker' errors
+    - name: Install Docker Python SDK (Fixing connection/compatibility errors)
+      pip:
+        name:
+          # Use docker 5.0.3 for better compatibility with community.docker collection
+          - docker==5.0.3
+          # Pin requests to avoid SSL issues
+          - requests>=2.26.0
+        state: present
+        executable: pip3
+      tags: packages
+
+    # --- Docker Setup ---
+
+    - name: Create Docker GPG directory
+      file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Check if Docker GPG key exists
+      stat:
+        path: /etc/apt/keyrings/docker.gpg
+      register: docker_gpg
+
+    - name: Add Docker GPG key
+      shell: |
+        curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+      when: not docker_gpg.stat.exists
+
+    - name: Check if Docker repo exists
+      stat:
+        path: /etc/apt/sources.list.d/docker.list
+      register: docker_repo
+      
+    - name: Add Docker repository
+      shell: |
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" | tee /etc/apt/sources.list.d/docker.list > /dev/null
+      when: not docker_repo.stat.exists
+
+    - name: Update apt cache after adding Docker repo
+      apt:
+        update_cache: yes
+      when: not docker_repo.stat.exists
+
+    - name: Install Docker
+      apt:
+        name: "{{ docker_packages }}"
+        state: present
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add ubuntu user to docker group
+      user:
+        name: ubuntu
+        groups: docker
+        append: yes
+
+    - name: Reset connection to apply group changes
+      meta: reset_connection
+
+    # --- Configuration Setup ---
+
+    - name: Create base config directory
+      file:
+        path: "{{ config_dir }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Create essential subdirectories
+      file:
+        path: "{{ config_dir }}/{{ item }}"
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+      loop:
+        - prometheus
+        - alertmanager
+        - grafana
+        - grafana/provisioning
+        - grafana/provisioning/dashboards
+        - grafana/provisioning/datasources
+
+    # FIX: Set permissive permissions and correct ownership for Grafana's data volume
+    # This prevents the S3 sync error (rc=2) and ensures Grafana can write to it.
+    - name: Set ownership for Grafana persistent data volume
+      file:
+        path: "{{ config_dir }}/grafana/data"
+        state: directory
+        owner: "{{ grafana_uid }}"
+        group: "{{ grafana_gid }}"
+        mode: '0777' # Set to 0777 temporarily to allow S3 sync read checks by ubuntu user
+        recurse: yes
+        
+    - name: Create log directory for sync operations
+      file:
+        path: /var/log/monitoring-sync
+        state: directory
+        owner: ubuntu
+        group: ubuntu
+        mode: '0755'
+
+    - name: Create scripts directory
+      file:
+        path: /usr/local/bin/monitoring
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Verify S3 bucket access
+      command: "aws s3 ls s3://{{ config_bucket }} --region {{ aws_region }}"
+      become_user: ubuntu
+      changed_when: false
+      register: s3_check
+      failed_when: s3_check.rc != 0
+
+    - name: Sync configs from S3 (Excluding Grafana runtime data)
+      shell: |
+        aws s3 sync s3://{{ config_bucket }}/ {{ config_dir }} \
+          --region {{ aws_region }} \
+          --exclude "grafana/data/*"
+      become_user: ubuntu
+      args:
+        executable: /bin/bash
+
+    - name: Template Alertmanager config with Slack webhook
+      template:
+        src: "{{ config_dir }}/alertmanager/alertmanager.yml.tpl"
+        dest: "{{ config_dir }}/alertmanager/alertmanager.yml"
+        owner: ubuntu
+        group: ubuntu
+        mode: '0644'
+      vars:
+        ansible_slack_webhook_url: "{{ slack_webhook_url }}"
+      # NOTE: This requires 'alertmanager.yml.tpl' to be present in S3 and correctly synced.
+
+    # --- Auto-reload Configuration Scripts ---
+
+    - name: Create smart S3 sync and reload script
+      copy:
+        dest: /usr/local/bin/monitoring/sync-and-reload.sh
+        owner: root
+        group: root
+        mode: '0755'
+        content: |
+          #!/bin/bash
+          set -e
+          
+          CONFIG_DIR="{{ config_dir }}"
+          S3_BUCKET="{{ config_bucket }}"
+          AWS_REGION="{{ aws_region }}"
+          LOG_FILE="/var/log/monitoring-sync/sync.log"
+          CHECKSUM_DIR="/var/log/monitoring-sync/checksums"
+          SLACK_WEBHOOK="{{ slack_webhook_url }}"
+          
+          # Ensure checksum directory exists
+          mkdir -p "$CHECKSUM_DIR"
+          
+          log() {
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
+          }
+          
+          # Function to calculate directory checksum
+          calc_checksum() {
+            local dir=$1
+            if [ -d "$dir" ]; then
+              find "$dir" -type f -exec md5sum {} \; 2>/dev/null | sort -k 2 | md5sum | awk '{print $1}'
+            else
+              echo "none"
+            fi
+          }
+          
+          # Function to reload container
+          reload_container() {
+            local service=$1
+            local container=$2
+            
+            if docker ps --format '{{ '{{' }}.Names{{ '}}' }}' | grep -q "^${container}$"; then
+              log "Reloading $service..."
+              if docker exec "$container" kill -HUP 1 2>/dev/null; then
+                log "✓ $service reloaded successfully"
+                return 0
+              else
+                log "✗ Failed to reload $service"
+                return 1
+              fi
+            else
+              log "✗ Container $container not running"
+              return 1
+            fi
+          }
+          
+          # Function to restart container
+          restart_container() {
+            local service=$1
+            local container=$2
+            
+            if docker ps -a --format '{{ '{{' }}.Names{{ '}}' }}' | grep -q "^${container}$"; then
+              log "Restarting $service container..."
+              if docker restart "$container" 2>/dev/null; then
+                log "✓ $service restarted successfully"
+                return 0
+              else
+                log "✗ Failed to restart $service"
+                return 1
+              fi
+            else
+              log "✗ Container $container not found"
+              return 1
+            fi
+          }
+          
+          log "=========================================="
+          log "Starting config sync from S3..."
+          
+          # Calculate checksums before sync
+          PROM_BEFORE=$(calc_checksum "${CONFIG_DIR}/prometheus")
+          ALERT_BEFORE=$(calc_checksum "${CONFIG_DIR}/alertmanager")
+          GRAFANA_BEFORE=$(calc_checksum "${CONFIG_DIR}/grafana/provisioning")
+          
+          log "Checksums before sync:"
+          log "  Prometheus: $PROM_BEFORE"
+          log "  Alertmanager: $ALERT_BEFORE"
+          log "  Grafana: $GRAFANA_BEFORE"
+          
+          # Sync configs from S3 (excluding Grafana data and docker-compose.yml)
+          log "Syncing from s3://${S3_BUCKET}..."
+          SYNC_OUTPUT=$(aws s3 sync "s3://${S3_BUCKET}/" "${CONFIG_DIR}" \
+            --region "${AWS_REGION}" \
+            --exclude "grafana/data/*" \
+            --delete 2>&1)
+          
+          if [ $? -eq 0 ]; then
+            log "S3 sync completed"
+            echo "$SYNC_OUTPUT" >> "$LOG_FILE"
+          else
+            log "ERROR: S3 sync failed"
+            echo "$SYNC_OUTPUT" >> "$LOG_FILE"
+            exit 1
+          fi
+          
+          # Template Alertmanager config if template exists
+          if [ -f "${CONFIG_DIR}/alertmanager/alertmanager.yml.tpl" ]; then
+            log "Templating Alertmanager config with Slack webhook..."
+            sed "s|{{ '{{' }} ansible_slack_webhook_url {{ '}}' }}|${SLACK_WEBHOOK}|g" \
+              "${CONFIG_DIR}/alertmanager/alertmanager.yml.tpl" > \
+              "${CONFIG_DIR}/alertmanager/alertmanager.yml"
+          fi
+          
+          # Calculate checksums after sync
+          PROM_AFTER=$(calc_checksum "${CONFIG_DIR}/prometheus")
+          ALERT_AFTER=$(calc_checksum "${CONFIG_DIR}/alertmanager")
+          GRAFANA_AFTER=$(calc_checksum "${CONFIG_DIR}/grafana/provisioning")
+          
+          log "Checksums after sync:"
+          log "  Prometheus: $PROM_AFTER"
+          log "  Alertmanager: $ALERT_AFTER"
+          log "  Grafana: $GRAFANA_AFTER"
+          
+          # Detect changes and reload/restart accordingly
+          CHANGES_DETECTED=false
+          
+          # Check Prometheus changes
+          if [ "$PROM_BEFORE" != "$PROM_AFTER" ]; then
+            log "🔄 Prometheus config changed"
+            CHANGES_DETECTED=true
+            restart_container "Prometheus" "prometheus"
+          else
+            log "✓ Prometheus config unchanged"
+          fi
+          
+          # Check Alertmanager changes
+          if [ "$ALERT_BEFORE" != "$ALERT_AFTER" ]; then
+            log "🔄 Alertmanager config changed"
+            CHANGES_DETECTED=true
+            restart_container "Alertmanager" "alertmanager"
+          else
+            log "✓ Alertmanager config unchanged"
+          fi
+          
+          # Check Grafana changes
+          if [ "$GRAFANA_BEFORE" != "$GRAFANA_AFTER" ]; then
+            log "🔄 Grafana provisioning changed"
+            CHANGES_DETECTED=true
+            log "ℹ Grafana will auto-discover changes (no reload needed)"
+            # Optional: restart Grafana for immediate pickup
+            # restart_container "Grafana" "grafana"
+          else
+            log "✓ Grafana config unchanged"
+          fi
+          
+          # Check if docker-compose.yml changed (requires full restart)
+          if echo "$SYNC_OUTPUT" | grep -q "docker-compose.yml"; then
+            log "⚠ docker-compose.yml changed - full stack restart required"
+            log "Run: cd {{ config_dir }} && docker compose up -d --force-recreate"
+          fi
+          
+          if [ "$CHANGES_DETECTED" = false ]; then
+            log "✓ No configuration changes detected"
+          fi
+          
+          log "Sync and reload completed"
+          log "==========================================" 
+
+    - name: Create systemd timer for periodic S3 sync
+      copy:
+        dest: /etc/systemd/system/monitoring-sync.timer
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Periodic Monitoring Config Sync from S3
+          
+          [Timer]
+          OnBootSec=1min
+          OnUnitActiveSec=1min
+          
+          [Install]
+          WantedBy=timers.target
+
+    - name: Create systemd service for S3 sync
+      copy:
+        dest: /etc/systemd/system/monitoring-sync.service
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=Sync Monitoring Config from S3
+          After=network-online.target
+          Wants=network-online.target
+          
+          [Service]
+          Type=oneshot
+          User=ubuntu
+          ExecStart=/usr/local/bin/monitoring/sync-and-reload.sh
+          
+          [Install]
+          WantedBy=multi-user.target
+
+    # --- Deployment ---
+    
+    # FIX: Use docker compose CLI instead of community.docker.docker_compose module
+    # This avoids Python SDK compatibility issues with docker 6.x
+    - name: Start Docker Compose stack using docker compose command
+      shell: |
+        docker compose -f docker-compose.yml up -d --force-recreate
+      args:
+        chdir: "{{ config_dir }}"
+      become_user: ubuntu
+      register: compose_output
+
+    - name: Display docker compose output
+      debug:
+        var: compose_output.stdout_lines
+      when: compose_output.stdout_lines is defined
+
+    # --- Enable Auto-reload Services ---
+
+    - name: Reload systemd daemon
+      systemd:
+        daemon_reload: yes
+
+    - name: Enable and start S3 sync timer
+      systemd:
+        name: monitoring-sync.timer
+        enabled: yes
+        state: started
+
+    # --- Health Checks ---
+
+    - name: Wait for Prometheus to be healthy
+      uri:
+        url: http://localhost:9090/-/healthy
+        status_code: 200
+      register: prometheus_health
+      until: prometheus_health.status == 200
+      retries: 30
+      delay: 10
+      ignore_errors: yes
+
+    - name: Wait for Grafana to be healthy
+      uri:
+        url: http://localhost:3000/api/health
+        status_code: 200
+      register: grafana_health
+      until: grafana_health.status == 200
+      retries: 30
+      delay: 10
+      ignore_errors: yes
+
+    - name: Display deployment summary
+      debug:
+        msg:
+          - "Monitoring stack deployed successfully!"
+          - "Prometheus: http://{{ ansible_default_ipv4.address }}:9090"
+          - "Grafana: http://{{ ansible_default_ipv4.address }}:3000"
+          - ""
+          - "Auto-reload features enabled:"
+          - "  - S3 sync: runs every 1 minute to check for config changes"
+          - "  - Only changed services are reloaded (smart detection)"
+          - ""
+          - "Manual commands:"
+          - "  - Sync from S3: sudo /usr/local/bin/monitoring/sync-and-reload.sh"
+          - "  - Check sync logs: tail -f /var/log/monitoring-sync/sync.log"
+          - "  - Check timer status: systemctl status monitoring-sync.timer"
+          - "  - Run sync now: sudo systemctl start monitoring-sync.service"

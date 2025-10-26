@@ -1,0 +1,55 @@
+# --- Terraform Files ---
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+override.tf
+override.tf.json
+*-override.tf
+*-override.tf.json
+.terraformrc
+terraform.rc
+
+# --- Ansible Files ---
+# Ignore temporary Ansible artifacts and Python environments
+.ansible/
+*.retry
+
+# --- Application Secrets ---
+# Terraform plan output might contain sensitive values
+*.tfplan
+
+# --- Local Dependency and Environment Files ---
+# Python Virtual Environments
+venv/
+.venv/
+__pycache__/
+
+# Compiled Python files
+*.pyc
+
+# Local log files (if any are generated outside of /var/log)
+*.log
+
+# --- IDE and Editor Files ---
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# --- SSH Keys ---
+*.pem
+*.key
+
+# --- Environment Variables ---
+.env
+.env.local
+*.tfvars
+secrets.auto.tfvars
+
+# --- Backup Files ---
+*.backup
+*.bak
+*.tmp
